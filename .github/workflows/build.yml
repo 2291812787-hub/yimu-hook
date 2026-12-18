@@ -32,7 +32,21 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build release APK
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Push error excerpt to branch on failure
+        if: failure()
+        run: |
+          git config user.email "ci@local"
+          git config user.name "ci"
+          grep -E "^e: |What went wrong|error:|Unresolved" build.log | head -30 > err.txt || echo "no match" > err.txt
+          git checkout --orphan err-tmp 2>/dev/null || git checkout err-tmp
+          git rm -rf . --cached > /dev/null 2>&1 || true
+          git add -f err.txt
+          git commit -m "build ${GITHUB_RUN_NUMBER} failed"
+          git push -f origin HEAD:ci-error
 
       - name: Align and sign
         run: |
