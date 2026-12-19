@@ -67,6 +67,17 @@ class HookEntry : IXposedHookLoadPackage {
                 }.onFailure { log("skip $clsName.$method: ${it.message}") }
             }
 
+            // 打印微信支付视图引擎的方法，定位真正的渲染入口
+            runCatching {
+                val eng = Class.forName(
+                    "com.tencent.mm.plugin.wallet_core.utils.WcPayViewEngineRender",
+                    false, lp.classLoader)
+                log("ENGINE ${eng.name}")
+                eng.declaredMethods.take(40).forEach { m ->
+                    log("  E.${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})")
+                }
+            }.onFailure { log("engine probe fail: ${it.message}") }
+
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
             log("HOOK FAILED ${t.javaClass.name}: ${t.message}")
