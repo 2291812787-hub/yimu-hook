@@ -4,31 +4,35 @@ import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
+import java.lang.reflect.Method
 
 /**
- * 探针 v4：找到真实的 XposedBridge 类（运行时被混淆）。
+ * 探针 v5：LSPosed 把 Xposed API 全部混淆重命名了。
+ * 已知真实类名：q.ipzYi.rbR.u.RuOnzi.l.XposedBridge（每次编译可能变）。
  *
- * 已知：de.robv.android.xposed.XposedBridge 在运行时不存在，
- * LSPosed 把它混淆成 q.ipzYi.rbR.u.RuOnzi.l.XposedBridge。
- * 所以通过 LoadPackageParam 实例的类加载器去定位。
+ * 做法：从 LoadPackageParam 所在包名推导 XposedBridge 的真实类名 ——
+ *   q.ipzYi.rbR.u.RuOnzi.l.callbacks.XC_LoadPackage$LoadPackageParam
+ *   → q.ipzYi.rbR.u.RuOnzi.l.XposedBridge
  */
 class HookEntry : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lp: XC_LoadPackage.LoadPackageParam) {
         if (lp.packageName != "com.tencent.mm") return
-        log("ENTER ${lp.packageName}")
+        log("ENTER")
 
         try {
-            // lp 这个实例是框架创建的，它的 Class 来自框架 ClassLoader
-            val frameCls = lp.javaClass
-            log("param class = ${frameCls.name}")
-            log("param loader = ${frameCls.classLoader}")
+            val paramCls = lp.javaClass
+            val frameLoader = paramCls.classLoader
+            // 从 ...callbacks.XC_LoadPackage$LoadPackageParam 推出根包
+            val full = paramCls.name                      // q.ipzYi.rbR.u.RuOnzi.l.callbacks.XC_LoadPackage$LoadPackageParam
+            val root = full.substringBefore(".callbacks")  // q.ipzYi.rbR.u.RuOnzi.l
+            log("root=$root")
 
-            val bridge = Class.forName("de.robv.android.xposed.XposedBridge",
-                false, frameCls.classLoader)
-            log("bridge = $bridge")
+            val bridge = Class.forName("$root.XposedBridge", false, frameLoader)
+            log("bridge=$bridge")
+
             bridge.declaredMethods.forEach { m ->
-                log("API ${m.returnType.simpleName} ${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})")
+                log("API ${m.returnType.name} ${m.name}(${m.parameterTypes.joinToString(",") { it.name }})")
             }
         } catch (t: Throwable) {
             log("FAIL ${t.javaClass.simpleName}: ${t.message}")
