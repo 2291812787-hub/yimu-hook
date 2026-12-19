@@ -67,16 +67,22 @@ class HookEntry : IXposedHookLoadPackage {
                 }.onFailure { log("skip $clsName.$method: ${it.message}") }
             }
 
-            // 打印微信支付视图引擎的方法，定位真正的渲染入口
-            runCatching {
-                val eng = Class.forName(
-                    "com.tencent.mm.plugin.wallet_core.utils.WcPayViewEngineRender",
-                    false, lp.classLoader)
-                log("ENGINE ${eng.name}")
-                eng.declaredMethods.take(40).forEach { m ->
-                    log("  E.${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})")
+            // 支付类是在付款那一刻才动态加载的。
+            // 所以 hook ClassLoader.loadClass：只要加载了支付相关类，就立刻记下来。
+            val clCls = Class.forName("java.lang.ClassLoader", false, lp.classLoader)
+            hookAll.invoke(null, clCls, "loadClass", object : de.robv.android.xposed.XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam?) {
+                    runCatching {
+                        val name = param?.args?.getOrNull(0) as? String ?: return
+                        if (name.contains("Pay") || name.contains("wallet") ||
+                            name.contains("kinda") && name.contains("Text")) {
+                            val r = param.result as? Class<*>
+                            PayBuffer.noteClass(name, r)
+                        }
+                    }
                 }
-            }.onFailure { log("engine probe fail: ${it.message}") }
+            })
+            log("hooked ClassLoader.loadClass")
 
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
@@ -110,6 +116,15 @@ object PayBuffer {
 
     private var mcpUrl = "http://127.0.0.1:8067/mcp"
     private var mcpToken = ""
+
+    private val seenCls = HashSet<String>()
+
+    /** 支付类被加载时记录类名——这些类名用于下一步定位真正的渲染点 */
+    @Synchronized
+    fun noteClass(name: String, cls: Class<*>?) {
+        if (cls == null || !seenCls.add(name)) return
+        HookEntry.log("CLS $name")
+    }
 
     fun loadConfig() {
         runCatching {
