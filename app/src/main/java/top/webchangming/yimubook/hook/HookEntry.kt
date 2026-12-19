@@ -6,69 +6,56 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
 
 /**
- * 探针版：证明能进微信/支付宝进程，并导出真实类名。
- *
- * 为什么先做探针：
- *   微信 8.0.80 里 MMRichText 类名已变（8.0.43 才有），
- *   写死类名 = 静默失效。先拿现场真实类名，再写 hook。
+ * 探针 v2：微信 8.0.80 里支付页用的是 MMKRichText（不是老的 MMRichText）。
+ * 这里把它的方法列表完整打印出来，确定 hook 点。
  */
 class HookEntry : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lp: XC_LoadPackage.LoadPackageParam) {
         if (lp.packageName !in TARGETS) return
-
         log("ENTER ${lp.packageName} pid=${android.os.Process.myPid()}")
-
-        runCatching { probeClasses(lp) }
-            .onFailure { log("probe failed: ${it.message}") }
+        runCatching { probe(lp) }.onFailure { log("probe failed: ${it.message}") }
     }
 
-    private fun probeClasses(lp: XC_LoadPackage.LoadPackageParam) {
-        val loader = lp.classLoader ?: run {
-            log("classLoader is null"); return
-        }
+    private fun probe(lp: XC_LoadPackage.LoadPackageParam) {
+        val loader = lp.classLoader ?: return
 
         val candidates = listOf(
-            "com.tencent.kinda.framework.widget.base.MMRichText",
-            "com.tencent.kinda.framework.widget.base.MMRichTextView",
-            "com.tencent.kinda.framework.widget.base.KindaRichText",
-            "com.tencent.mm.plugin.wallet_core.ui.view.WcPayMoneyTextView",
-            "com.tencent.mm.ui.widget.MMTextView",
-            "com.tencent.mm.ui.base.MMTextView",
-            "com.alipay.mobile.nebula.webview.APWebView"
+            "com.tencent.kinda.framework.widget.base.MMKRichText",
+            "com.tencent.kinda.framework.widget.base.MMKTextView",
+            "com.tencent.kinda.framework.widget.base.KindaTextView",
+            "com.tencent.mm.ui.widget.MMTextView"
         )
 
-        var found = 0
-        candidates.forEach { name ->
+        for (name in candidates) {
             val cls = runCatching { Class.forName(name, false, loader) }.getOrNull()
-            if (cls == null) {
-                log("missing $name")
-                return@forEach
-            }
-            found++
+            if (cls == null) { log("missing $name"); continue }
             log("FOUND $name")
-            cls.declaredMethods.take(40).forEach { m ->
-                log("   .${m.name}(${m.parameterTypes.joinToString { it.simpleName }})")
+            runCatching {
+                // 打印所有方法签名，重点找 setText/appendText/append
+                cls.declaredMethods
+                    .filter { m ->
+                        val n = m.name
+                        n.contains("Text", true) || n.contains("append", true) ||
+                                n.contains("set", true) && m.parameterTypes.size == 1
+                    }
+                    .take(30)
+                    .forEach { m ->
+                        log("   .${m.name}(${m.parameterTypes.joinToString { it.simpleName }})")
+                    }
             }
-        }
-
-        if (found == 0) {
-            log("没有候选类命中。需要在运行时枚举 Kinda 包下的类名。")
+            // 父类也看一眼
+            runCatching { log("   super=${cls.superclass?.name}") }
         }
     }
 
-    /** 同时写系统日志和文件，确保探针一定留痕 */
     private fun log(msg: String) {
-        val line = "[YimuHook] $msg"
-        runCatching { XposedBridge.log(line) }
-        runCatching { File(LOG_PATH).appendText("$line\n") }
+        runCatching { XposedBridge.log("[YimuHook] $msg") }
+        runCatching { File(LOG).appendText("[YimuHook] $msg\n") }
     }
 
     companion object {
-        private const val LOG_PATH = "/data/local/tmp/yimuhook.log"
-        private val TARGETS = setOf(
-            "com.tencent.mm",
-            "com.eg.android.AlipayGphone"
-        )
+        private const val LOG = "/data/local/tmp/yimuhook.log"
+        private val TARGETS = setOf("com.tencent.mm", "com.eg.android.AlipayGphone")
     }
 }
