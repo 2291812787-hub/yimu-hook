@@ -53,36 +53,26 @@ class HookEntry : IXposedHookLoadPackage {
 
             // 保留 Kinda 支付组件 + MMTextView（转账页可能用它）
             // TextView 级别不放，避免聊天列表噪音。
-            val targets = listOf(
-                "com.tencent.kinda.framework.widget.base.MMKRichText" to "appendText",
-                "com.tencent.kinda.framework.widget.base.MMKButton" to "setText",
-                "com.tencent.kinda.framework.widget.base.KindaTextView" to "setText",
-                "com.tencent.mm.ui.widget.MMTextView" to "setText"
-            )
-            for ((clsName, method) in targets) {
-                runCatching {
-                    val c = Class.forName(clsName, false, lp.classLoader)
-                    hookAll.invoke(null, c, method, hookInstance)
-                    log("hooked $clsName.$method")
-                }.onFailure { log("skip $clsName.$method: ${it.message}") }
-            }
+            // ★ 核心 hook：微信把付款信息写入 SQLite 的 AppMessage 表。
+            //   实证来源：AutoAccounting 的 DatabaseHooker、Wechatxposed 的 ReceivingHook。
+            //   ContentValues 此时还是明文（加密发生在落盘之后）。
+            //   type=5 二维码收付款 / 2000 转账 / 2001 红包
+            val dbCls = Class.forName(
+                "com.tencent.wcdb.database.SQLiteDatabase", false, lp.classLoader)
 
-            // 支付类是在付款那一刻才动态加载的。
-            // 所以 hook ClassLoader.loadClass：只要加载了支付相关类，就立刻记下来。
-            val clCls = Class.forName("java.lang.ClassLoader", false, lp.classLoader)
-            hookAll.invoke(null, clCls, "loadClass", object : de.robv.android.xposed.XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam?) {
-                    runCatching {
-                        val name = param?.args?.getOrNull(0) as? String ?: return
-                        if (name.contains("Pay") || name.contains("wallet") ||
-                            name.contains("kinda") && name.contains("Text")) {
-                            val r = param.result as? Class<*>
-                            PayBuffer.noteClass(name, r)
+            hookAll.invoke(null, dbCls, "insert",
+                object : de.robv.android.xposed.XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam?) {
+                        runCatching {
+                            val args = param?.args ?: return
+                            val table = args.getOrNull(0) as? String ?: return
+                            if (table != "AppMessage") return
+                            val cv = args.getOrNull(2) as? android.content.ContentValues ?: return
+                            PayBuffer.onAppMessage(cv)
                         }
                     }
-                }
-            })
-            log("hooked ClassLoader.loadClass")
+                })
+            log("hooked SQLiteDatabase.insert (AppMessage)")
 
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
@@ -108,11 +98,6 @@ object PayBuffer {
     private const val MIN_GAP = 30_000L
     private const val CFG = "/data/local/tmp/yimuhook_cfg.txt"
 
-    private var money: String? = null
-    private var tools: String? = null
-    private var shop: String? = null
-    private var at = 0L
-    private var lastWrite = 0L
 
     private var mcpUrl = "http://127.0.0.1:8067/mcp"
     private var mcpToken = ""
@@ -124,6 +109,83 @@ object PayBuffer {
     fun noteClass(name: String, cls: Class<*>?) {
         if (cls == null || !seenCls.add(name)) return
         HookEntry.log("CLS $name")
+    }
+
+    /**
+     * 处理微信写入 AppMessage 的支付消息。
+     * type: 5=二维码收付款 2000=转账 2001=红包
+     */
+    @Synchronized
+    fun onAppMessage(cv: android.content.ContentValues) {
+        val type = cv.getAsInteger("type") ?: 0
+        HookEntry.log("APPMESSAGE type=$type keys=${cv.keySet().joinToString(",")}")
+
+        val desc = cv.getAsString("description").orEmpty()
+        val title = cv.getAsString("title").orEmpty()
+        HookEntry.log("  title=$title desc=${desc.take(80)}")
+
+        val amount = extractMoney(desc) ?: extractMoney(title) ?: run {
+            HookEntry.log("  未解析到金额")
+            return
+        }
+        if (amount <= 0) return
+
+        val account = extractAccount(desc + " " + title)
+        val remark = listOf(title, desc.lineSequence().firstOrNull().orEmpty())
+            .filter { it.isNotBlank() }.distinct().joinToString(" · ").take(90)
+
+        HookEntry.log("PAY amount=$amount account=$account")
+        writeBill(amount, account, remark)
+    }
+
+    /** 从「付款金额￥1.00」「收款金额￥5.00」里取数值 */
+    private fun extractMoney(text: String): Double? {
+        if (text.isBlank()) return null
+        Regex("""[¥￥]\s*(\d+(?:\.\d{1,2})?)""").find(text)?.let {
+            return it.groupValues[1].toDoubleOrNull()
+        }
+        Regex("""金额\s*[:：]?\s*(\d+(?:\.\d{1,2})?)""").find(text)?.let {
+            return it.groupValues[1].toDoubleOrNull()
+        }
+        return null
+    }
+
+    private fun extractAccount(text: String): String = when {
+        text.contains("零钱") -> "微信钱包"
+        text.contains("花呗") -> "花呗"
+        text.contains("招商") -> "招商银行"
+        text.contains("平安") -> "平安银行信用卡"
+        else -> ""
+    }
+
+    /** 写进一木：MCP 优先，失败退回 URL Scheme */
+    fun writeBill(amount: Double, account: String, remark: String) {
+        val cat = pickCategory(remark)
+        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(java.util.Date())
+
+        val args = JSONObject().apply {
+            put("amount", amount)
+            put("type", "expense")
+            put("category", cat)
+            if (account.isNotBlank()) put("account", account)
+            put("remark", remark.ifBlank { "微信支付" })
+            put("time", now)
+        }
+        var ok = Mcp.post(mcpUrl, mcpToken, args)
+        HookEntry.log("mcp write=$ok")
+        if (!ok) {
+            ok = YimuScheme.addBill(amount, account, "", remark.ifBlank { "微信支付" }, now)
+            HookEntry.log("scheme fallback=$ok")
+        }
+    }
+
+    fun pickCategory(text: String): String = when {
+        Regex("餐|饭|外卖|奶茶|咖啡|水果").containsMatchIn(text) -> "食品餐饮"
+        Regex("纸|日用|清洁|洗衣|收纳").containsMatchIn(text) -> "生活/日用"
+        Regex("衣|裤|鞋|护肤").containsMatchIn(text) -> "服饰/个护"
+        Regex("打车|地铁|公交|加油|停车").containsMatchIn(text) -> "出行交通"
+        Regex("药|医院").containsMatchIn(text) -> "医疗保健"
+        else -> "生活/日用"
     }
 
     fun loadConfig() {
@@ -141,86 +203,12 @@ object PayBuffer {
 
     private var rawCount = 0
 
-    @Synchronized
-    fun onText(raw: String) {
-        val text = raw.trim()
-        if (text.isEmpty()) return
 
-        // 诊断：把前 200 条渲染文字全部记下来，看清微信到底给了什么
-        // 只记录可能跟支付有关的文字，过滤聊天列表噪音
-        val interesting = Regex("""[¥￥]\d|零钱|银行卡|信用卡|储蓄卡|花呗|余额|付款|转账|收款|支付""")
-            .containsMatchIn(text)
-        if (interesting) {
-            rawCount++
-            HookEntry.log("HIT[$rawCount] ${text.take(60)}")
-        }
-        val now = System.currentTimeMillis()
-        if (now - at > HOLD_MS) reset()
 
-        when {
-            Regex("""[¥￥]\s*\d+(\.\d{1,2})?""").containsMatchIn(text) -> {
-                money = Regex("""[¥￥]\s*(\d+(\.\d{1,2})?)""")
-                    .find(text)?.groupValues?.get(1)?.let { "¥$it" }
-            }
-            Regex("""(零钱|银行卡|信用卡|储蓄卡|花呗|余额)""").containsMatchIn(text) -> {
-                tools = text.take(30)
-            }
-            Regex("""(付款给|转账给|收款方)""").containsMatchIn(text) -> {
-                shop = text.take(30)
-            }
-        }
-        at = now
-        HookEntry.log("buf money=$money tools=$tools shop=$shop")
 
-        if (money != null && tools != null && now - lastWrite > MIN_GAP) {
-            lastWrite = now
-            flush()
-        }
-    }
 
-    private fun reset() { money = null; tools = null; shop = null }
 
-    private fun flush() {
-        val m = money ?: return
-        val amount = m.removePrefix("¥").toDoubleOrNull() ?: return
-        val channel = tools ?: ""
-        val account = mapAccount(channel)
-        val remark = listOf(shop ?: "", channel).filter { it.isNotBlank() }
-            .joinToString(" · ").take(100)
 
-        HookEntry.log("FLUSH amount=$amount account=$account shop=$shop")
-
-        val cat = pickCategory(remark)
-        val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date())
-
-        // 优先 MCP（支持完整字段：分类/账户/备注）
-        val args = JSONObject().apply {
-            put("amount", amount)
-            put("type", "expense")
-            put("category", cat)
-            if (account.isNotBlank()) put("account", account)
-            put("remark", remark.ifBlank { "微信支付" })
-            put("time", now)
-        }
-        var ok = Mcp.post(mcpUrl, mcpToken, args)
-        HookEntry.log("mcp write=$ok")
-
-        // MCP 不可用时退回 URL Scheme（只带金额/账户/备注）
-        if (!ok) {
-            ok = YimuScheme.addBill(amount, account, "", remark.ifBlank { "微信支付" }, now)
-            HookEntry.log("scheme fallback=$ok")
-        }
-        reset()
-    }
-
-    private fun pickCategory(text: String): String = when {
-        Regex("餐|饭|外卖|奶茶|咖啡|水果").containsMatchIn(text) -> "食品餐饮"
-        Regex("纸|日用|清洁|洗衣|收纳").containsMatchIn(text) -> "生活/日用"
-        Regex("衣|裤|鞋|护肤").containsMatchIn(text) -> "服饰/个护"
-        Regex("打车|地铁|公交|加油|停车").containsMatchIn(text) -> "出行交通"
-        Regex("药|医院").containsMatchIn(text) -> "医疗保健"
-        else -> "生活/日用"
-    }
 
     private fun mapAccount(t: String): String = when {
         t.contains("零钱") -> "微信钱包"
