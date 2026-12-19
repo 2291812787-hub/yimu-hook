@@ -6,29 +6,32 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
 
 /**
- * 探针 v3：不再猜 XposedBridge 的方法签名，
- * 直接把它的全部方法（含返回类型）打印出来。
+ * 探针 v4：找到真实的 XposedBridge 类（运行时被混淆）。
+ *
+ * 已知：de.robv.android.xposed.XposedBridge 在运行时不存在，
+ * LSPosed 把它混淆成 q.ipzYi.rbR.u.RuOnzi.l.XposedBridge。
+ * 所以通过 LoadPackageParam 实例的类加载器去定位。
  */
 class HookEntry : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lp: XC_LoadPackage.LoadPackageParam) {
         if (lp.packageName != "com.tencent.mm") return
         log("ENTER ${lp.packageName}")
+
         try {
-            // XposedBridge 在运行时被混淆，按已知全名找不到，
-            // 但可以通过我们自己声明的接口所在包拿到同包下的类
-            val bridge = Class.forName("de.robv.android.xposed.XposedBridge", false, lp.classLoader)
-            log("bridge=$bridge")
+            // lp 这个实例是框架创建的，它的 Class 来自框架 ClassLoader
+            val frameCls = lp.javaClass
+            log("param class = ${frameCls.name}")
+            log("param loader = ${frameCls.classLoader}")
+
+            val bridge = Class.forName("de.robv.android.xposed.XposedBridge",
+                false, frameCls.classLoader)
+            log("bridge = $bridge")
             bridge.declaredMethods.forEach { m ->
-                val params = m.parameterTypes.joinToString(",") { it.simpleName }
-                log("API ${m.returnType.simpleName} ${m.name}($params)")
-            }
-            bridge.declaredFields.forEach { f ->
-                log("FIELD ${f.type.simpleName} ${f.name}")
+                log("API ${m.returnType.simpleName} ${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})")
             }
         } catch (t: Throwable) {
-            log("probe failed ${t.javaClass.name}: ${t.message}")
-            t.stackTrace.take(4).forEach { log("  at $it") }
+            log("FAIL ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
