@@ -28,13 +28,10 @@ android {
 }
 
 dependencies {
-    /**
-     * 关键：必须是 compileOnly。
-     *
-     * LSPosed 运行时会注入它自己的 Xposed API。
-     * 若把 de/robv/android/xposed/** 打进 APK，
-     * HookEntry 实现的就是 APK 自带的那份接口，
-     * 框架 instanceof 判断失败 → 模块被静默跳过（日志一片空白）。
-     */
+    // 必须是 compileOnly：
+    // LSPosed 运行时会注入它自己的 Xposed API。
+    // 若把 de.robv.android.xposed 下的类打进 APK，
+    // HookEntry 实现的就是 APK 自带的那份接口，
+    // 框架 instanceof 判断失败，模块会被静默跳过（日志一片空白）。
     compileOnly(files("libs/xposed-api-stub.jar"))
 }
