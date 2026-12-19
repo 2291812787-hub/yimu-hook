@@ -11,8 +11,8 @@ android {
         applicationId = "top.webchangming.yimubook.hook"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "4.3-filtered"
+        versionCode = 13
+        versionName = "4.4-scheme"
     }
 
     buildTypes {

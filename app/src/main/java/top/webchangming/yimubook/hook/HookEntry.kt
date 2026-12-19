@@ -164,16 +164,36 @@ object PayBuffer {
 
         HookEntry.log("FLUSH amount=$amount account=$account shop=$shop")
 
+        val cat = pickCategory(remark)
+        val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date())
+
+        // 优先 MCP（支持完整字段：分类/账户/备注）
         val args = JSONObject().apply {
             put("amount", amount)
             put("type", "expense")
-            put("category", "生活/日用")
+            put("category", cat)
             if (account.isNotBlank()) put("account", account)
             put("remark", remark.ifBlank { "微信支付" })
-            put("time", SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date()))
+            put("time", now)
         }
-        HookEntry.log("write=${Mcp.post(mcpUrl, mcpToken, args)}")
+        var ok = Mcp.post(mcpUrl, mcpToken, args)
+        HookEntry.log("mcp write=$ok")
+
+        // MCP 不可用时退回 URL Scheme（只带金额/账户/备注）
+        if (!ok) {
+            ok = YimuScheme.addBill(amount, account, "", remark.ifBlank { "微信支付" }, now)
+            HookEntry.log("scheme fallback=$ok")
+        }
         reset()
+    }
+
+    private fun pickCategory(text: String): String = when {
+        Regex("餐|饭|外卖|奶茶|咖啡|水果").containsMatchIn(text) -> "食品餐饮"
+        Regex("纸|日用|清洁|洗衣|收纳").containsMatchIn(text) -> "生活/日用"
+        Regex("衣|裤|鞋|护肤").containsMatchIn(text) -> "服饰/个护"
+        Regex("打车|地铁|公交|加油|停车").containsMatchIn(text) -> "出行交通"
+        Regex("药|医院").containsMatchIn(text) -> "医疗保健"
+        else -> "生活/日用"
     }
 
     private fun mapAccount(t: String): String = when {
@@ -209,4 +229,53 @@ object Mcp {
         HookEntry.log("mcp err: ${e.javaClass.simpleName} ${e.message}")
         false
     }
+}
+
+/**
+ * 用一木记账的 URL Scheme 直接记账。
+ *
+ * 官方文档：yimu://api/addbill?type=expense&money=..&category=..&time=..&remark=..
+ * 优点：不依赖 MCP 服务常开、不需要鉴权、一木在线即可。
+ *
+ * 模块运行在微信进程里，没有 Activity 上下文，
+ * 所以用 su am start 让系统去拉起一木。
+ */
+object YimuScheme {
+
+    fun addBill(
+        amount: Double,
+        account: String,
+        category: String,
+        remark: String,
+        time: String
+    ): Boolean {
+        val money = String.format(Locale.CHINA, "%.2f", amount)
+        val q = buildString {
+            append("yimu://api/addbill?")
+            append("type=expense")
+            append("&money=").append(money)
+            if (account.isNotBlank()) append("&asset=").append(enc(account))
+            if (category.isNotBlank()) append("&category=").append(enc(category))
+            append("&time=").append(enc(time))
+            append("&remark=").append(enc(remark))
+        }
+        HookEntry.log("scheme: $q")
+
+        // 直接调用系统 start 命令（模块在 app 进程，可执行 am）
+        return try {
+            val p = ProcessBuilder(
+                "am", "start", "-a", "android.intent.action.VIEW", "-d", q
+            ).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText()
+            p.waitFor()
+            HookEntry.log("am: ${out.take(120)}")
+            !out.contains("Error")
+        } catch (e: Exception) {
+            HookEntry.log("am err: ${e.message}")
+            false
+        }
+    }
+
+    private fun enc(s: String): String =
+        java.net.URLEncoder.encode(s, "UTF-8")
 }
