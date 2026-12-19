@@ -5,7 +5,6 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import org.json.JSONObject
 import java.io.File
-import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -35,24 +34,15 @@ class HookEntry : IXposedHookLoadPackage {
             // 找 XC_MethodHook 类
             val hookCls = Class.forName("$root.XC_MethodHook", false, frameLoader)
 
-            // 用动态代理实现一个 XC_MethodHook：拦截 beforeHookedMethod
-            val hookInstance = Proxy.newProxyInstance(frameLoader, arrayOf(hookCls)) { _, method, args ->
-                when (method.name) {
-                    "beforeHookedMethod" -> {
-                        runCatching {
-                            val param = args?.getOrNull(0)
-                            val text = param?.javaClass?.getField("args")
-                                ?.get(param) as? Array<*>
-                            val s = text?.getOrNull(0) as? String
-                            if (s != null) PayBuffer.onText(s)
-                        }
-                        null
+            // XC_MethodHook 是抽象类（不是接口），必须继承。
+            // 继承我们自己的 stub：框架运行时会把它替换成真实类，
+            // 方法名和签名一致，所以能正确回调。
+            val hookInstance = object : de.robv.android.xposed.XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam?) {
+                    runCatching {
+                        val s = param?.args?.getOrNull(0) as? String
+                        if (!s.isNullOrEmpty()) PayBuffer.onText(s)
                     }
-                    "afterHookedMethod" -> null
-                    "toString" -> "YimuHookProxy"
-                    "hashCode" -> System.identityHashCode(method)
-                    "equals" -> false
-                    else -> null
                 }
             }
 
