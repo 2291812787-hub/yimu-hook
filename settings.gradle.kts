@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "YimuHook"
 include(":app")
+include(":stub")
