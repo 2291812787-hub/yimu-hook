@@ -51,7 +51,8 @@ class HookEntry : IXposedHookLoadPackage {
             } ?: throw IllegalStateException("hookAllMethods not found")
             hookAll.isAccessible = true
 
-            // 多挂几个点：Kinda 富文本 + 所有 TextView.setText + Button 文案
+            // 保留 Kinda 支付组件 + MMTextView（转账页可能用它）
+            // TextView 级别不放，避免聊天列表噪音。
             val targets = listOf(
                 "com.tencent.kinda.framework.widget.base.MMKRichText" to "appendText",
                 "com.tencent.kinda.framework.widget.base.MMKButton" to "setText",
@@ -65,13 +66,6 @@ class HookEntry : IXposedHookLoadPackage {
                     log("hooked $clsName.$method")
                 }.onFailure { log("skip $clsName.$method: ${it.message}") }
             }
-
-            // 额外：hook TextView.setText 做兜底（frameworks 类）
-            runCatching {
-                val tv = Class.forName("android.widget.TextView", false, lp.classLoader)
-                hookAll.invoke(null, tv, "setText", hookInstance)
-                log("hooked android.widget.TextView.setText")
-            }.onFailure { log("skip TextView: ${it.message}") }
 
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
@@ -127,9 +121,12 @@ object PayBuffer {
         if (text.isEmpty()) return
 
         // 诊断：把前 200 条渲染文字全部记下来，看清微信到底给了什么
-        if (rawCount < 200) {
+        // 只记录可能跟支付有关的文字，过滤聊天列表噪音
+        val interesting = Regex("""[¥￥]\d|零钱|银行卡|信用卡|储蓄卡|花呗|余额|付款|转账|收款|支付""")
+            .containsMatchIn(text)
+        if (interesting) {
             rawCount++
-            HookEntry.log("RAW[$rawCount] ${text.take(60)}")
+            HookEntry.log("HIT[$rawCount] ${text.take(60)}")
         }
         val now = System.currentTimeMillis()
         if (now - at > HOLD_MS) reset()
