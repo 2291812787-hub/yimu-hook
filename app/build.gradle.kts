@@ -11,8 +11,8 @@ android {
         applicationId = "top.webchangming.yimubook.hook"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "3.2-api-probe"
+        versionCode = 9
+        versionName = "4.0-wechat-ok"
     }
 
     buildTypes {

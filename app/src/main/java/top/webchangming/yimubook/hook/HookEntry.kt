@@ -3,16 +3,23 @@ package top.webchangming.yimubook.hook
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import org.json.JSONObject
 import java.io.File
-import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * 探针 v5：LSPosed 把 Xposed API 全部混淆重命名了。
- * 已知真实类名：q.ipzYi.rbR.u.RuOnzi.l.XposedBridge（每次编译可能变）。
+ * 一木自动记账 X — 微信支付页 hook（正式版）。
  *
- * 做法：从 LoadPackageParam 所在包名推导 XposedBridge 的真实类名 ——
- *   q.ipzYi.rbR.u.RuOnzi.l.callbacks.XC_LoadPackage$LoadPackageParam
- *   → q.ipzYi.rbR.u.RuOnzi.l.XposedBridge
+ * LSPosed 把 Xposed API 全部混淆，且 hookAllMethods 返回 java.util.Set。
+ * 为避免任何签名不匹配，这里全部走反射调用。
+ *
+ * hook 点（实测微信 8.0.80）：
+ *   com.tencent.kinda.framework.widget.base.MMKRichText.appendText(String)
  */
 class HookEntry : IXposedHookLoadPackage {
 
@@ -21,26 +28,174 @@ class HookEntry : IXposedHookLoadPackage {
         log("ENTER")
 
         try {
-            val paramCls = lp.javaClass
-            val frameLoader = paramCls.classLoader
-            // 从 ...callbacks.XC_LoadPackage$LoadPackageParam 推出根包
-            val full = paramCls.name                      // q.ipzYi.rbR.u.RuOnzi.l.callbacks.XC_LoadPackage$LoadPackageParam
-            val root = full.substringBefore(".callbacks")  // q.ipzYi.rbR.u.RuOnzi.l
-            log("root=$root")
+            val frameLoader = lp.javaClass.classLoader
+            val root = lp.javaClass.name.substringBefore(".callbacks")
+            val bridgeCls = Class.forName("$root.XposedBridge", false, frameLoader)
 
-            val bridge = Class.forName("$root.XposedBridge", false, frameLoader)
-            log("bridge=$bridge")
+            // 找 XC_MethodHook 类
+            val hookCls = Class.forName("$root.XC_MethodHook", false, frameLoader)
 
-            bridge.declaredMethods.forEach { m ->
-                log("API ${m.returnType.name} ${m.name}(${m.parameterTypes.joinToString(",") { it.name }})")
+            // 用动态代理实现一个 XC_MethodHook：拦截 beforeHookedMethod
+            val hookInstance = Proxy.newProxyInstance(frameLoader, arrayOf(hookCls)) { _, method, args ->
+                when (method.name) {
+                    "beforeHookedMethod" -> {
+                        runCatching {
+                            val param = args?.getOrNull(0)
+                            val text = param?.javaClass?.getField("args")
+                                ?.get(param) as? Array<*>
+                            val s = text?.getOrNull(0) as? String
+                            if (s != null) PayBuffer.onText(s)
+                        }
+                        null
+                    }
+                    "afterHookedMethod" -> null
+                    "toString" -> "YimuHookProxy"
+                    "hashCode" -> System.identityHashCode(method)
+                    "equals" -> false
+                    else -> null
+                }
             }
+
+            val target = Class.forName(
+                "com.tencent.kinda.framework.widget.base.MMKRichText", false, lp.classLoader)
+
+            val hookAll = bridgeCls.declaredMethods.firstOrNull {
+                it.name == "hookAllMethods" && it.parameterTypes.size == 3
+            } ?: throw IllegalStateException("hookAllMethods not found")
+
+            hookAll.isAccessible = true
+            hookAll.invoke(null, target, "appendText", hookInstance)
+            log("hooked MMKRichText.appendText OK")
+
+            PayBuffer.loadConfig()
         } catch (t: Throwable) {
-            log("FAIL ${t.javaClass.simpleName}: ${t.message}")
+            log("HOOK FAILED ${t.javaClass.name}: ${t.message}")
+            t.stackTrace.take(5).forEach { log("  $it") }
         }
     }
 
-    private fun log(msg: String) {
-        runCatching { XposedBridge.log("[YimuHook] $msg") }
-        runCatching { File("/data/local/tmp/yimuhook.log").appendText("[YimuHook] $msg\n") }
+    companion object {
+        private const val LOG = "/data/local/tmp/yimuhook.log"
+
+        fun log(msg: String) {
+            runCatching { XposedBridge.log("[YimuHook] $msg") }
+            runCatching { File(LOG).appendText("[YimuHook] $msg\n") }
+        }
+    }
+}
+
+/** 支付信息缓冲：金额 / 渠道 / 收款方 聚合成一笔 */
+object PayBuffer {
+
+    private const val HOLD_MS = 120_000L
+    private const val MIN_GAP = 30_000L
+    private const val CFG = "/data/local/tmp/yimuhook_cfg.txt"
+
+    private var money: String? = null
+    private var tools: String? = null
+    private var shop: String? = null
+    private var at = 0L
+    private var lastWrite = 0L
+
+    private var mcpUrl = "http://127.0.0.1:8067/mcp"
+    private var mcpToken = ""
+
+    fun loadConfig() {
+        runCatching {
+            val f = File(CFG)
+            if (f.exists()) f.readLines().forEach { line ->
+                when {
+                    line.startsWith("url=") -> mcpUrl = line.removePrefix("url=").trim()
+                    line.startsWith("token=") -> mcpToken = line.removePrefix("token=").trim()
+                }
+            }
+            HookEntry.log("cfg url=$mcpUrl tokenLen=${mcpToken.length}")
+        }
+    }
+
+    @Synchronized
+    fun onText(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - at > HOLD_MS) reset()
+
+        when {
+            Regex("""[¥￥]\s*\d+(\.\d{1,2})?""").containsMatchIn(text) -> {
+                money = Regex("""[¥￥]\s*(\d+(\.\d{1,2})?)""")
+                    .find(text)?.groupValues?.get(1)?.let { "¥$it" }
+            }
+            Regex("""(零钱|银行卡|信用卡|储蓄卡|花呗|余额)""").containsMatchIn(text) -> {
+                tools = text.take(30)
+            }
+            Regex("""(付款给|转账给|收款方)""").containsMatchIn(text) -> {
+                shop = text.take(30)
+            }
+        }
+        at = now
+        HookEntry.log("buf money=$money tools=$tools shop=$shop")
+
+        if (money != null && tools != null && now - lastWrite > MIN_GAP) {
+            lastWrite = now
+            flush()
+        }
+    }
+
+    private fun reset() { money = null; tools = null; shop = null }
+
+    private fun flush() {
+        val m = money ?: return
+        val amount = m.removePrefix("¥").toDoubleOrNull() ?: return
+        val channel = tools ?: ""
+        val account = mapAccount(channel)
+        val remark = listOf(shop ?: "", channel).filter { it.isNotBlank() }
+            .joinToString(" · ").take(100)
+
+        HookEntry.log("FLUSH amount=$amount account=$account shop=$shop")
+
+        val args = JSONObject().apply {
+            put("amount", amount)
+            put("type", "expense")
+            put("category", "生活/日用")
+            if (account.isNotBlank()) put("account", account)
+            put("remark", remark.ifBlank { "微信支付" })
+            put("time", SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date()))
+        }
+        HookEntry.log("write=${Mcp.post(mcpUrl, mcpToken, args)}")
+        reset()
+    }
+
+    private fun mapAccount(t: String): String = when {
+        t.contains("零钱") -> "微信钱包"
+        t.contains("花呗") -> "花呗"
+        t.contains("招商") -> "招商银行"
+        t.contains("平安") -> "平安银行信用卡"
+        else -> ""
+    }
+}
+
+object Mcp {
+    fun post(url: String, token: String, billArgs: JSONObject): Boolean = try {
+        val body = JSONObject().apply {
+            put("jsonrpc", "2.0"); put("id", 1); put("method", "tools/call")
+            put("params", JSONObject().apply {
+                put("name", "add_bill"); put("arguments", billArgs)
+            })
+        }.toString()
+
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 6000; readTimeout = 12000; doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Accept", "application/json, text/event-stream")
+            if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+        }
+        conn.outputStream.use { it.write(body.toByteArray()) }
+        val resp = conn.inputStream.bufferedReader().readText()
+        HookEntry.log("mcp: ${resp.take(140)}")
+        !resp.contains("\"isError\":true")
+    } catch (e: Exception) {
+        HookEntry.log("mcp err: ${e.javaClass.simpleName} ${e.message}")
+        false
     }
 }
