@@ -46,16 +46,32 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             }
 
-            val target = Class.forName(
-                "com.tencent.kinda.framework.widget.base.MMKRichText", false, lp.classLoader)
-
             val hookAll = bridgeCls.declaredMethods.firstOrNull {
                 it.name == "hookAllMethods" && it.parameterTypes.size == 3
             } ?: throw IllegalStateException("hookAllMethods not found")
-
             hookAll.isAccessible = true
-            hookAll.invoke(null, target, "appendText", hookInstance)
-            log("hooked MMKRichText.appendText OK")
+
+            // 多挂几个点：Kinda 富文本 + 所有 TextView.setText + Button 文案
+            val targets = listOf(
+                "com.tencent.kinda.framework.widget.base.MMKRichText" to "appendText",
+                "com.tencent.kinda.framework.widget.base.MMKButton" to "setText",
+                "com.tencent.kinda.framework.widget.base.KindaTextView" to "setText",
+                "com.tencent.mm.ui.widget.MMTextView" to "setText"
+            )
+            for ((clsName, method) in targets) {
+                runCatching {
+                    val c = Class.forName(clsName, false, lp.classLoader)
+                    hookAll.invoke(null, c, method, hookInstance)
+                    log("hooked $clsName.$method")
+                }.onFailure { log("skip $clsName.$method: ${it.message}") }
+            }
+
+            // 额外：hook TextView.setText 做兜底（frameworks 类）
+            runCatching {
+                val tv = Class.forName("android.widget.TextView", false, lp.classLoader)
+                hookAll.invoke(null, tv, "setText", hookInstance)
+                log("hooked android.widget.TextView.setText")
+            }.onFailure { log("skip TextView: ${it.message}") }
 
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
@@ -103,10 +119,18 @@ object PayBuffer {
         }
     }
 
+    private var rawCount = 0
+
     @Synchronized
     fun onText(raw: String) {
         val text = raw.trim()
         if (text.isEmpty()) return
+
+        // 诊断：把前 200 条渲染文字全部记下来，看清微信到底给了什么
+        if (rawCount < 200) {
+            rawCount++
+            HookEntry.log("RAW[$rawCount] ${text.take(60)}")
+        }
         val now = System.currentTimeMillis()
         if (now - at > HOLD_MS) reset()
 
