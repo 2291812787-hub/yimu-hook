@@ -31,11 +31,12 @@ class HookEntry : IXposedHookLoadPackage {
         if (lp.packageName !in TARGETS) return
         log("ENTER ${lp.packageName}")
 
-        runCatching {
+        try {
             val cls = XposedHelpers.findClass(
                 "com.tencent.kinda.framework.widget.base.MMKRichText",
                 lp.classLoader
             )
+            log("cls=$cls")
             XposedBridge.hookAllMethods(cls, "appendText", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     runCatching {
@@ -49,7 +50,10 @@ class HookEntry : IXposedHookLoadPackage {
 
             // 每次微信启动先确认一木可用
             runCatching { PayBuffer.loadConfig() }
-        }.onFailure { log("hook failed: ${it.message}") }
+        } catch (t: Throwable) {
+            log("HOOK FAILED ${t.javaClass.name}: ${t.message}")
+            t.stackTrace.take(6).forEach { log("   at $it") }
+        }
     }
 
     companion object {
