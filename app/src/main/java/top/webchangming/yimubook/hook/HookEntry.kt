@@ -31,28 +31,13 @@ class HookEntry : IXposedHookLoadPackage {
             val root = lp.javaClass.name.substringBefore(".callbacks")
             val bridgeCls = Class.forName("$root.XposedBridge", false, frameLoader)
 
-            // 找 XC_MethodHook 类
-            val hookCls = Class.forName("$root.XC_MethodHook", false, frameLoader)
 
             // XC_MethodHook 是抽象类（不是接口），必须继承。
-            // 继承我们自己的 stub：框架运行时会把它替换成真实类，
-            // 方法名和签名一致，所以能正确回调。
-            val hookInstance = object : de.robv.android.xposed.XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam?) {
-                    runCatching {
-                        val s = param?.args?.getOrNull(0) as? String
-                        if (!s.isNullOrEmpty()) PayBuffer.onText(s)
-                    }
-                }
-            }
-
             val hookAll = bridgeCls.declaredMethods.firstOrNull {
                 it.name == "hookAllMethods" && it.parameterTypes.size == 3
             } ?: throw IllegalStateException("hookAllMethods not found")
             hookAll.isAccessible = true
 
-            // 保留 Kinda 支付组件 + MMTextView（转账页可能用它）
-            // TextView 级别不放，避免聊天列表噪音。
             // ★ 核心 hook：微信把付款信息写入 SQLite 的 AppMessage 表。
             //   实证来源：AutoAccounting 的 DatabaseHooker、Wechatxposed 的 ReceivingHook。
             //   ContentValues 此时还是明文（加密发生在落盘之后）。
