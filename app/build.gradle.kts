@@ -11,8 +11,8 @@ android {
         applicationId = "top.webchangming.yimubook.hook"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0-probe"
+        versionCode = 2
+        versionName = "1.1-probe"
     }
 
     buildTypes {
@@ -28,4 +28,13 @@ android {
 }
 
 dependencies {
+    /**
+     * 关键：必须是 compileOnly。
+     *
+     * LSPosed 运行时会注入它自己的 Xposed API。
+     * 若把 de/robv/android/xposed/** 打进 APK，
+     * HookEntry 实现的就是 APK 自带的那份接口，
+     * 框架 instanceof 判断失败 → 模块被静默跳过（日志一片空白）。
+     */
+    compileOnly(files("libs/xposed-api-stub.jar"))
 }
