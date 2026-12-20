@@ -47,20 +47,6 @@ class HookEntry : IXposedHookLoadPackage {
                 "com.tencent.wcdb.compat.SQLiteDatabase"
             )
 
-            // 先打印两个 SQLiteDatabase 变体存在哪些方法
-            for (clsName in listOf(
-                "com.tencent.wcdb.database.SQLiteDatabase",
-                "com.tencent.wcdb.compat.SQLiteDatabase")) {
-                runCatching {
-                    val c = Class.forName(clsName, false, lp.classLoader)
-                    log("DB $clsName")
-                    c.declaredMethods.filter { it.name.startsWith("insert") }
-                        .forEach { m ->
-                            log("   .${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})")
-                        }
-                }.onFailure { log("DB $clsName 不存在: ${it.message}") }
-            }
-
             // insert 和 insertWithOnConflict 都要挂：
             // 微信实际用的是 insertWithOnConflict（AutoAccounting 源码即如此）
             for (dbCls in dbClasses.filter {
@@ -85,32 +71,34 @@ class HookEntry : IXposedHookLoadPackage {
               }
             }
 
-            // WCDB 新架构：真正落库可能走 HandleORMOperation / Table 等
-            val wcdbTargets = listOf(
-                "com.tencent.wcdb.core.HandleORMOperation" to "insertOrReplace",
-                "com.tencent.wcdb.core.HandleORMOperation" to "insert",
-                "com.tencent.wcdb.core.Table" to "insertOrReplace",
-                "com.tencent.wcdb.core.Table" to "insert",
-                "com.tencent.wcdb.core.Database" to "insertOrReplace",
-                "com.tencent.wcdb.core.Database" to "insert"
+            // 支付结果 Activity 启动时带着数据，hook onCreate 把 Intent extras 全打出来
+            val payUIs = listOf(
+                "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                "com.tencent.mm.plugin.remittance.ui.RemittanceFinishUI",
+                "com.tencent.mm.plugin.wallet.pay.ui.WalletPayUI",
+                "com.tencent.mm.plugin.wallet.pay.ui.WalletPayResultUI",
+                "com.tencent.mm.plugin.wallet_core.ui.WalletPayResultUI",
+                "com.tencent.mm.plugin.offline.ui.WalletOfflineEntranceUI"
             )
-            for ((cls, m) in wcdbTargets) {
+            for (ui in payUIs) {
                 runCatching {
-                    val c = Class.forName(cls, false, lp.classLoader)
-                    hookAll.invoke(null, c, m, object : de.robv.android.xposed.XC_MethodHook() {
+                    val c = Class.forName(ui, false, lp.classLoader)
+                    hookAll.invoke(null, c, "onCreate", object : de.robv.android.xposed.XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam?) {
                             runCatching {
-                                HookEntry.log("WCDB ${c.simpleName}.$m args=${param?.args?.size}")
-                                param?.args?.forEachIndexed { i, a ->
-                                    if (a is android.content.ContentValues) {
-                                        PayBuffer.onTableWrite("?", a)
-                                    }
+                                val act = param?.thisObject ?: return
+                                val getIntent = act.javaClass.getMethod("getIntent")
+                                val intent = getIntent.invoke(act) as? android.content.Intent ?: return
+                                val ex = intent.extras ?: return
+                                HookEntry.log("UI ${c.simpleName} extras:")
+                                ex.keySet().forEach { k ->
+                                    HookEntry.log("   $k = ${ex.get(k)}")
                                 }
                             }
                         }
                     })
-                    log("hooked ${c.simpleName}.$m")
-                }.onFailure { log("skip $cls.$m") }
+                    log("hooked ${c.simpleName}.onCreate")
+                }.onFailure { log("skip $ui") }
             }
 
             PayBuffer.loadConfig()
@@ -164,19 +152,30 @@ object PayBuffer {
             tableHits++
             HookEntry.log("TABLE[$tableHits] $table keys=${cv.keySet().joinToString(",")}")
         }
-        if (table != "AppMessage") return
+        // 自动记账源码实证：微信支付数据在两张表
+        //   AppMessage : type=5(二维码收付款) 2000(转账)
+        //   message    : type=419430449(转账) 436207665(红包) 318767153(消息盒子)
+        if (table != "AppMessage" && table != "message") return
 
         val type = cv.getAsInteger("type") ?: 0
-        HookEntry.log("APPMESSAGE type=$type")
+        HookEntry.log("HITTABLE=$table type=$type")
 
+        // AppMessage 用 description；message 表用 content（XML）
         val desc = cv.getAsString("description").orEmpty()
+        val content = cv.getAsString("content").orEmpty()
         val title = cv.getAsString("title").orEmpty()
-        HookEntry.log("  title=$title desc=${desc.take(80)}")
 
-        val amount = extractMoney(desc) ?: extractMoney(title) ?: run {
-            HookEntry.log("  未解析到金额")
-            return
-        }
+        val text = listOf(title, desc, content).filter { it.isNotBlank() }.joinToString(" ")
+        HookEntry.log("  keys=${cv.keySet().joinToString(",")}")
+        HookEntry.log("  text=${text.take(150)}")
+
+        val amount = extractMoney(desc)
+            ?: extractMoney(content)
+            ?: extractMoney(title)
+            ?: run {
+                HookEntry.log("  未解析到金额")
+                return
+            }
         if (amount <= 0) return
 
         val account = extractAccount(desc + " " + title)
