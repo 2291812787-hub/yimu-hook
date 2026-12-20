@@ -85,6 +85,34 @@ class HookEntry : IXposedHookLoadPackage {
               }
             }
 
+            // WCDB 新架构：真正落库可能走 HandleORMOperation / Table 等
+            val wcdbTargets = listOf(
+                "com.tencent.wcdb.core.HandleORMOperation" to "insertOrReplace",
+                "com.tencent.wcdb.core.HandleORMOperation" to "insert",
+                "com.tencent.wcdb.core.Table" to "insertOrReplace",
+                "com.tencent.wcdb.core.Table" to "insert",
+                "com.tencent.wcdb.core.Database" to "insertOrReplace",
+                "com.tencent.wcdb.core.Database" to "insert"
+            )
+            for ((cls, m) in wcdbTargets) {
+                runCatching {
+                    val c = Class.forName(cls, false, lp.classLoader)
+                    hookAll.invoke(null, c, m, object : de.robv.android.xposed.XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam?) {
+                            runCatching {
+                                HookEntry.log("WCDB ${c.simpleName}.$m args=${param?.args?.size}")
+                                param?.args?.forEachIndexed { i, a ->
+                                    if (a is android.content.ContentValues) {
+                                        PayBuffer.onTableWrite("?", a)
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    log("hooked ${c.simpleName}.$m")
+                }.onFailure { log("skip $cls.$m") }
+            }
+
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
             log("HOOK FAILED ${t.javaClass.name}: ${t.message}")
