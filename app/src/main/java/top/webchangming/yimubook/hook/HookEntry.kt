@@ -42,12 +42,31 @@ class HookEntry : IXposedHookLoadPackage {
             //   实证来源：AutoAccounting 的 DatabaseHooker、Wechatxposed 的 ReceivingHook。
             //   ContentValues 此时还是明文（加密发生在落盘之后）。
             //   type=5 二维码收付款 / 2000 转账 / 2001 红包
-            val dbCls = Class.forName(
-                "com.tencent.wcdb.database.SQLiteDatabase", false, lp.classLoader)
+            val dbClasses = listOf(
+                "com.tencent.wcdb.database.SQLiteDatabase",
+                "com.tencent.wcdb.compat.SQLiteDatabase"
+            )
+
+            // 先打印两个 SQLiteDatabase 变体存在哪些方法
+            for (clsName in listOf(
+                "com.tencent.wcdb.database.SQLiteDatabase",
+                "com.tencent.wcdb.compat.SQLiteDatabase")) {
+                runCatching {
+                    val c = Class.forName(clsName, false, lp.classLoader)
+                    log("DB $clsName")
+                    c.declaredMethods.filter { it.name.startsWith("insert") }
+                        .forEach { m ->
+                            log("   .${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})")
+                        }
+                }.onFailure { log("DB $clsName 不存在: ${it.message}") }
+            }
 
             // insert 和 insertWithOnConflict 都要挂：
             // 微信实际用的是 insertWithOnConflict（AutoAccounting 源码即如此）
-            for (m in listOf("insert", "insertWithOnConflict")) {
+            for (dbCls in dbClasses.filter {
+                runCatching { Class.forName(it, false, lp.classLoader) }.isSuccess
+            }) {
+              for (m in listOf("insert", "insertWithOnConflict")) {
                 runCatching {
                     hookAll.invoke(null, dbCls, m,
                         object : de.robv.android.xposed.XC_MethodHook() {
@@ -61,8 +80,9 @@ class HookEntry : IXposedHookLoadPackage {
                                 }
                             }
                         })
-                    log("hooked SQLiteDatabase.$m")
+                    log("hooked ${dbCls.substringAfterLast('.')}.$m")
                 }.onFailure { log("skip $m: ${it.message}") }
+              }
             }
 
             PayBuffer.loadConfig()
