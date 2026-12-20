@@ -11,8 +11,8 @@ android {
         applicationId = "top.webchangming.yimubook.hook"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "5.0-sqlite-hook"
+        versionCode = 17
+        versionName = "5.1-conflict-hook"
     }
 
     buildTypes {

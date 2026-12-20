@@ -45,19 +45,25 @@ class HookEntry : IXposedHookLoadPackage {
             val dbCls = Class.forName(
                 "com.tencent.wcdb.database.SQLiteDatabase", false, lp.classLoader)
 
-            hookAll.invoke(null, dbCls, "insert",
-                object : de.robv.android.xposed.XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam?) {
-                        runCatching {
-                            val args = param?.args ?: return
-                            val table = args.getOrNull(0) as? String ?: return
-                            if (table != "AppMessage") return
-                            val cv = args.getOrNull(2) as? android.content.ContentValues ?: return
-                            PayBuffer.onAppMessage(cv)
-                        }
-                    }
-                })
-            log("hooked SQLiteDatabase.insert (AppMessage)")
+            // insert 和 insertWithOnConflict 都要挂：
+            // 微信实际用的是 insertWithOnConflict（AutoAccounting 源码即如此）
+            for (m in listOf("insert", "insertWithOnConflict")) {
+                runCatching {
+                    hookAll.invoke(null, dbCls, m,
+                        object : de.robv.android.xposed.XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam?) {
+                                runCatching {
+                                    val args = param?.args ?: return
+                                    val table = args.getOrNull(0) as? String ?: return
+                                    val cv = args.filterIsInstance<android.content.ContentValues>()
+                                        .firstOrNull() ?: return
+                                    PayBuffer.onTableWrite(table, cv)
+                                }
+                            }
+                        })
+                    log("hooked SQLiteDatabase.$m")
+                }.onFailure { log("skip $m: ${it.message}") }
+            }
 
             PayBuffer.loadConfig()
         } catch (t: Throwable) {
@@ -101,9 +107,20 @@ object PayBuffer {
      * type: 5=二维码收付款 2000=转账 2001=红包
      */
     @Synchronized
-    fun onAppMessage(cv: android.content.ContentValues) {
+    /** 任何表写入都看一眼，先确认微信到底往哪些表写了什么 */
+    private var tableHits = 0
+
+    @Synchronized
+    fun onTableWrite(table: String, cv: android.content.ContentValues) {
+        // 诊断：记录前 60 次写入（不含 message 聊天表）
+        if (table != "message" && tableHits < 60) {
+            tableHits++
+            HookEntry.log("TABLE[$tableHits] $table keys=${cv.keySet().joinToString(",")}")
+        }
+        if (table != "AppMessage") return
+
         val type = cv.getAsInteger("type") ?: 0
-        HookEntry.log("APPMESSAGE type=$type keys=${cv.keySet().joinToString(",")}")
+        HookEntry.log("APPMESSAGE type=$type")
 
         val desc = cv.getAsString("description").orEmpty()
         val title = cv.getAsString("title").orEmpty()
