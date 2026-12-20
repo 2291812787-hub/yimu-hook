@@ -102,14 +102,13 @@ object PayBuffer {
         HookEntry.log("CLS $name")
     }
 
-    /**
-     * 处理微信写入 AppMessage 的支付消息。
-     * type: 5=二维码收付款 2000=转账 2001=红包
-     */
-    @Synchronized
-    /** 任何表写入都看一眼，先确认微信到底往哪些表写了什么 */
+    /** 诊断计数器：记录前 60 次非聊天表的写入 */
     private var tableHits = 0
 
+    /**
+     * 处理微信写库。
+     * AppMessage 表：type 5=二维码收付款 2000=转账 2001=红包
+     */
     @Synchronized
     fun onTableWrite(table: String, cv: android.content.ContentValues) {
         // 诊断：记录前 60 次写入（不含 message 聊天表）
